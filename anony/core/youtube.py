@@ -130,7 +130,7 @@ class YouTube:
                 tracks.append(track)
         return tracks
 
-    async def related(self, video_id: str, exclude: set, max_sec: int) -> Track | None:
+    async def related(self, last: Track, exclude, max_sec: int) -> Track | None:
         """Pick the next song from YouTube's mix for the given video."""
         opts = {
             "quiet": True,
@@ -144,14 +144,14 @@ class YouTube:
         def _extract():
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(
-                    f"{self.base}{video_id}&list=RD{video_id}", download=False
+                    f"{self.base}{last.id}&list=RD{last.id}", download=False
                 )
 
         try:
             info = await asyncio.to_thread(_extract)
         except Exception as ex:
-            logger.warning("Autoplay lookup failed: %s", ex)
-            return None
+            logger.warning("Autoplay mix lookup failed: %s", ex)
+            info = {}
 
         for data in info.get("entries") or []:
             seconds = int(data.get("duration") or 0)
@@ -168,6 +168,26 @@ class YouTube:
                 thumbnail=f"https://i.ytimg.com/vi/{data['id']}/hqdefault.jpg",
                 url=self.base + data["id"],
             )
+
+        # Mix unavailable (YouTube often blocks server IPs): use normal search
+        try:
+            query = f"{last.channel_name or last.title} songs"
+            results = await VideosSearch(query, limit=20, with_live=False).next()
+            entries = results["result"]
+        except Exception as ex:
+            logger.warning("Autoplay search failed: %s", ex)
+            return None
+
+        for data in entries:
+            if data.get("id") in exclude:
+                continue
+            try:
+                track = self._track(data, view_count="")
+            except Exception:
+                continue
+            if track and track.duration_sec <= max_sec:
+                return track
+        logger.warning("Autoplay found no song after %s", last.id)
         return None
 
     async def api_download(self, video_id: str, video: bool, filename: str) -> str | None:
