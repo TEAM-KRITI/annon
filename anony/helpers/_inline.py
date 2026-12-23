@@ -166,7 +166,7 @@ class Inline:
                 ],
                 [
                     self.ikb(text=lang["support"], url=config.SUPPORT_CHAT),
-                    self.ikb(text=lang["about"], callback_data="about"),
+                    self.ikb(text=lang["update"], url=config.SUPPORT_CHANNEL),
                 ],
                 [self.ikb(text=lang["help"], callback_data="help")],
             ]
