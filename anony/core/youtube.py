@@ -13,8 +13,18 @@ from pathlib import Path
 
 from py_yt import Playlist, VideosSearch
 
-from anony import config, logger
+from anony import logger
 from anony.helpers import Track, utils
+
+
+TITLE_LIMIT = 20
+
+
+def short_title(title: str) -> str:
+    title = (title or "Unknown").strip()
+    if len(title) <= TITLE_LIMIT:
+        return title
+    return title[:TITLE_LIMIT].rstrip() + "…"
 
 
 class DummyLogger:
@@ -90,7 +100,7 @@ class YouTube:
                 duration=data.get("duration"),
                 duration_sec=utils.to_seconds(data.get("duration")),
                 message_id=m_id,
-                title=data.get("title")[:25],
+                title=short_title(data.get("title")),
                 thumbnail=data.get("thumbnails", [{}])[-1].get("url").split("?")[0],
                 url=data.get("link"),
                 view_count=data.get("viewCount", {}).get("short"),
@@ -108,7 +118,7 @@ class YouTube:
                     channel_name=data.get("channel", {}).get("name", ""),
                     duration=data.get("duration"),
                     duration_sec=utils.to_seconds(data.get("duration")),
-                    title=data.get("title")[:25],
+                    title=short_title(data.get("title")),
                     thumbnail=data.get("thumbnails")[-1].get("url").split("?")[0],
                     url=data.get("link").split("&list=")[0],
                     user=user,
@@ -120,80 +130,49 @@ class YouTube:
             pass
         return tracks
 
-    async def related(self, video_id: str, exclude: set, max_sec: int) -> Track | None:
-        """Pick the next song from YouTube's mix for the given video."""
+    async def related(self, video_id: str, exclude, max_sec: int, video: bool = False) -> Track | None:
+        """Pick the next song from the YouTube mix of the last played one."""
         opts = {
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
-            "playlistend": 25,
-            "cookiefile": self.get_cookies(),
+            "playlistend": 15,
             "logger": DummyLogger(),
+            "cookiefile": self.get_cookies(),
         }
+        url = f"{self.base}{video_id}&list=RD{video_id}"
 
         def _extract():
             with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(
-                    f"{self.base}{video_id}&list=RD{video_id}", download=False
-                )
+                return ydl.extract_info(url, download=False)
 
         try:
             info = await asyncio.to_thread(_extract)
         except Exception as ex:
-            logger.warning("Autoplay lookup failed: %s", ex)
+            logger.warning("Autoplay search failed: %s", ex)
             return None
 
-        for data in info.get("entries") or []:
+        for data in (info or {}).get("entries") or []:
+            vid = data.get("id")
             seconds = int(data.get("duration") or 0)
-            if data.get("id") in exclude or not 0 < seconds <= max_sec:
+            if not vid or vid in exclude or not 0 < seconds <= max_sec:
                 continue
-            m, s = divmod(seconds, 60)
-            h, m = divmod(m, 60)
+            mins, secs = divmod(seconds, 60)
+            hours, mins = divmod(mins, 60)
+            duration = f"{hours}:{mins:02}:{secs:02}" if hours else f"{mins:02}:{secs:02}"
             return Track(
-                id=data["id"],
-                channel_name=data.get("channel") or data.get("uploader") or "YouTube",
-                duration=f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}",
+                id=vid,
+                channel_name=data.get("channel") or data.get("uploader") or "",
+                duration=duration,
                 duration_sec=seconds,
-                title=(data.get("title") or "Unknown")[:25],
-                thumbnail=f"https://i.ytimg.com/vi/{data['id']}/hqdefault.jpg",
-                url=self.base + data["id"],
+                title=short_title(data.get("title")),
+                thumbnail=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                url=self.base + vid,
+                user="Autoplay",
+                view_count="",
+                video=video,
             )
         return None
-
-    async def api_download(self, video_id: str, video: bool, filename: str) -> str | None:
-        if not config.API_KEY:
-            return None
-
-        temp = f"{filename}.{id(asyncio.current_task())}.part"
-        params = {
-            "url": video_id,
-            "type": "video" if video else "audio",
-            "api_key": config.API_KEY,
-        }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    f"{config.API_URL}/download",
-                    params=params,
-                    timeout=aiohttp.ClientTimeout(total=600 if video else 300),
-                ) as resp:
-                    if resp.status != 200 or resp.content_type == "application/json":
-                        logger.warning("Download API failed with status %s", resp.status)
-                        return None
-                    with open(temp, "wb") as fw:
-                        async for chunk in resp.content.iter_chunked(131072):
-                            fw.write(chunk)
-            if not os.path.getsize(temp):
-                return None
-            os.replace(temp, filename)
-            return filename
-        except Exception as ex:
-            # Only the error type: the message can contain the API key
-            logger.warning("Download API error: %s", type(ex).__name__)
-            return None
-        finally:
-            if os.path.exists(temp):
-                os.remove(temp)
 
     async def download(self, video_id: str, video: bool = False) -> str | None:
         url = self.base + video_id
@@ -201,9 +180,6 @@ class YouTube:
         filename = f"downloads/{video_id}.{ext}"
 
         if Path(filename).exists():
-            return filename
-
-        if await self.api_download(video_id, video, filename):
             return filename
 
         cookie = self.get_cookies()
