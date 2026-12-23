@@ -9,7 +9,8 @@ class Config:
         self.API_HASH = getenv("API_HASH")
 
         self.BOT_TOKEN = getenv("BOT_TOKEN")
-        self.MONGO_URL = getenv("MONGO_URL")
+        # strip spaces/quotes pasted by mistake
+        self.MONGO_URL = getenv("MONGO_URL", "").strip().strip("\"'")
 
         self.LOGGER_ID = int(getenv("LOGGER_ID", 0))
         self.OWNER_ID = int(getenv("OWNER_ID", 0))
@@ -22,6 +23,10 @@ class Config:
 
         self.AUTO_BROADCAST: bool = getenv("AUTO_BROADCAST", "True").lower() == "true"
         self.BROADCASTS_PER_DAY = max(1, int(getenv("BROADCASTS_PER_DAY", 12)))
+
+        # Download API (key from @SHRUTIAPIBOT); yt-dlp is used if it fails
+        self.API_URL = getenv("SHRUTI_API_URL", "https://api.shrutibots.in").rstrip("/")
+        self.API_KEY = getenv("SHRUTI_API_KEY", "ShrutiBotsh2jcm4QdSPD4etzslKWd")
 
         self.SESSION1 = getenv("SESSION", None)
         self.SESSION2 = getenv("SESSION2", None)
