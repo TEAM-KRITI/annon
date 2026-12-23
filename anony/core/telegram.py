@@ -112,7 +112,7 @@ class Telegram:
                 file_path=file_path,
                 message_id=sent.id,
                 url=msg.link,
-                title=file_title[:25],
+                title=file_title[:20].rstrip() + ("…" if len(file_title) > 20 else ""),
                 video=video,
             )
         except asyncio.CancelledError:
