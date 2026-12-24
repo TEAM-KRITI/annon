@@ -26,7 +26,7 @@ class Config:
 
         # Download API (key from @SHRUTIAPIBOT); yt-dlp is used if it fails
         self.API_URL = getenv("SHRUTI_API_URL", "https://api.shrutibots.in").rstrip("/")
-        self.API_KEY = getenv("SHRUTI_API_KEY", "ShrutiBotsh2jcm4QdSPD4etzslKWd")
+        self.API_KEY = getenv("SHRUTI_API_KEY", "")
 
         self.SESSION1 = getenv("SESSION", None)
         self.SESSION2 = getenv("SESSION2", None)
