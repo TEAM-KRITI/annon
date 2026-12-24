@@ -3,8 +3,6 @@
 # This file is part of AnonXMusic
 
 
-from collections import defaultdict, deque
-
 from ntgcalls import (ConnectionNotFound, TelegramServerError,
                       RTMPStreamingUnsupported, ConnectionError,
                       TransportParseException)
@@ -22,9 +20,19 @@ from anony.helpers import Media, Track, buttons
 class TgCall(PyTgCalls):
     def __init__(self):
         self.clients = []
-        self.autoplay: set[int] = set()
-        self.history = defaultdict(lambda: deque(maxlen=50))
-        self.auto_count = defaultdict(int)
+        self.history = {}
+
+    async def delete_message(self, chat_id: int, media: Media | Track | None) -> None:
+        """Delete the chat message belonging to a finished or skipped track."""
+        if not media or not media.message_id:
+            return
+        try:
+            await app.delete_messages(
+                chat_id=chat_id, message_ids=media.message_id, revoke=True
+            )
+        except Exception:
+            pass
+        media.message_id = 0
 
     async def pause(self, chat_id: int) -> bool:
         client = await db.get_assistant(chat_id)
@@ -42,12 +50,14 @@ class TgCall(PyTgCalls):
         except (ConnectionNotFound, exceptions.NotInCallError):
             await self.stop(chat_id)
 
-    async def stop(self, chat_id: int) -> None:
+    async def stop(self, chat_id: int, delete: bool = True) -> None:
         client = await db.get_assistant(chat_id)
+        if delete:
+            await self.delete_message(chat_id, queue.get_current(chat_id))
         queue.clear(chat_id)
+        self.history.pop(chat_id, None)
         await db.remove_call(chat_id)
         await db.set_loop(chat_id, 0)
-        self.auto_count[chat_id] = 0
 
         try:
             await client.leave_call(chat_id, close=False)
@@ -72,6 +82,7 @@ class TgCall(PyTgCalls):
 
         if not media.file_path:
             await message.edit_text(_lang["error_no_file"].format(config.SUPPORT_CHAT))
+            media.message_id = 0
             return await self.play_next(chat_id)
 
         stream = types.MediaStream(
@@ -94,7 +105,6 @@ class TgCall(PyTgCalls):
             )
             if not seek_time:
                 media.time = 1
-                self.auto_count[chat_id] = 0
                 await db.add_call(chat_id)
                 text = _lang["play_media"].format(
                     media.url,
@@ -133,17 +143,17 @@ class TgCall(PyTgCalls):
             await message.edit_text(_lang["error_no_file"].format(config.SUPPORT_CHAT))
             await self.play_next(chat_id)
         except exceptions.NoActiveGroupCall:
-            await self.stop(chat_id)
+            await self.stop(chat_id, delete=False)
             await message.edit_text(_lang["error_no_call"])
         except exceptions.NoAudioSourceFound:
             await message.edit_text(_lang["error_no_audio"])
             await self.play_next(chat_id)
         except (ConnectionError, ConnectionNotFound, TelegramServerError,
                 TransportParseException, TimeoutError):
-            await self.stop(chat_id)
+            await self.stop(chat_id, delete=False)
             await message.edit_text(_lang["error_tg_server"])
         except RTMPStreamingUnsupported:
-            await self.stop(chat_id)
+            await self.stop(chat_id, delete=False)
             await message.edit_text(_lang["error_rtmp"])
 
 
@@ -152,6 +162,7 @@ class TgCall(PyTgCalls):
             return
 
         media = queue.get_current(chat_id)
+        await self.delete_message(chat_id, media)
         _lang = await lang.get_lang(chat_id)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_again"])
         media.message_id = msg.id
@@ -163,7 +174,21 @@ class TgCall(PyTgCalls):
             await db.set_loop(chat_id, loop - 1)
             return await self.replay(chat_id)
 
-        current = queue.get_current(chat_id)
+        last = queue.get_current(chat_id)
+        if isinstance(last, Track):
+            history = self.history.setdefault(chat_id, [])
+            history.append(last.id)
+            del history[:-50]
+
+        # keep the finished song's message, only remove its buttons
+        if last and last.message_id:
+            try:
+                await app.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=last.message_id, reply_markup=None
+                )
+            except Exception:
+                pass
+            last.message_id = 0
         media = queue.get_next(chat_id)
         try:
             if media.message_id:
@@ -176,13 +201,29 @@ class TgCall(PyTgCalls):
         except Exception:
             pass
 
+        if not media and chat_id in db.autoplay and isinstance(last, Track):
+            skip = set(self.history[chat_id])
+            for _ in range(3):  # try another song if a download fails
+                track = await yt.related(last, skip, config.DURATION_LIMIT)
+                if not track:
+                    break
+                skip.add(track.id)
+                track.video = last.video
+                track.user = app.mention
+                track.file_path = await yt.download(track.id, video=track.video)
+                # /stop may have run, or a user added a song, meanwhile
+                if not await db.get_call(chat_id):
+                    return
+                if media := queue.get_current(chat_id):
+                    break
+                if track.file_path:
+                    media = track
+                    queue.add(chat_id, media)
+                    break
+                logger.warning("Autoplay download failed: %s", track.id)
+
         if not media:
-            media = await self._autoplay_next(chat_id, current)
-            if not media:
-                # /stop may already have run while we were searching
-                if await db.get_call(chat_id):
-                    await self.stop(chat_id)
-                return
+            return await self.stop(chat_id)
 
         _lang = await lang.get_lang(chat_id)
         msg = await app.send_message(chat_id=chat_id, text=_lang["play_next"])
@@ -196,29 +237,6 @@ class TgCall(PyTgCalls):
 
         media.message_id = msg.id
         await self.play_media(chat_id, msg, media)
-
-
-    async def _autoplay_next(self, chat_id: int, last: Media | Track | None):
-        if chat_id not in self.autoplay or not isinstance(last, Track):
-            return None
-        # stop after 3 autoplay picks in a row that never played
-        if self.auto_count[chat_id] >= 3:
-            return None
-
-        self.history[chat_id].append(last.id)
-        track = await yt.related(
-            last.id, self.history[chat_id], config.DURATION_LIMIT, last.video
-        )
-        if not await db.get_call(chat_id):
-            return None
-        # a user may have added a song during the search
-        if queued := queue.get_current(chat_id):
-            return queued
-        if track:
-            self.history[chat_id].append(track.id)
-            self.auto_count[chat_id] += 1
-            queue.add(chat_id, track)
-        return track
 
 
     async def ping(self) -> float:
